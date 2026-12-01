@@ -247,6 +247,8 @@ export function parseHealth(b) {
   const hr = intOf(b.resting_hr, 20, 250); if (hr != null) out.resting_hr = Math.round(hr);
   const hv = intOf(b.hrv_ms ?? b.hrv, 1, 1000); if (hv != null) out.hrv_ms = r1(hv);
   const st = intOf(b.steps, 0, 300000, true); if (st != null) out.steps = Math.round(st);
+  const feel = typeof b.feel === 'string' ? Number(b.feel) : b.feel;
+  if (Number.isInteger(feel) && intOf(feel, 1, 5) === feel) out.feel = feel;
   return out;
 }
 export function healthLines(h) {

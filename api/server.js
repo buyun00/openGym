@@ -91,6 +91,9 @@ const DEFAULT_LANG = (() => {
 // sign-in throttle asks (limitAddress below); the bundled compose file sets it, because the API
 // is reachable there only through the web container, which overwrites those headers.
 const TRUST_PROXY = /^(1|true|yes|on)$/i.test(process.env.TRUST_PROXY || '');
+const REQUIRE_API_TOKEN = /^(1|true|yes|on)$/i.test(process.env.REQUIRE_API_TOKEN || '');
+const TOKEN_FAILURES = createBackoff({ free: 5, baseMs: 60000, maxMs: 3600000 });
+const TOKEN_FAILURE_BUDGET = createWindow({ max: 300, windowMs: 60000, maxKeys: 1 });
 // 90 days keeps someone who trains a few times a week permanently signed in without a stolen
 // cookie staying good for a year. Overridable because a family instance and one on the open
 // internet don't want the same number. Only affects cookies minted from now on — the expiry is
@@ -1939,7 +1942,7 @@ function hookUser(req) {
   const got = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
   const a = Buffer.from(got), b = Buffer.from(tok);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-  return db.users.find(u => u.id === uid) || null;
+  return db.users.find(u => u.id === uid && !u.disabled) || null;
 }
 const EQUIP_DIR = path.join(DATA, 'equipment-photos');
 function saveEquipPhoto(data) {
@@ -2434,9 +2437,36 @@ const routes = {
       Object.assign(result, health);
       const lines = result.message ? result.message.split('\n') : [bodyHook.dateLine(date)];
       result.message = [...lines, ...bodyHook.healthLines(health)].join('\n');
-      const data = { date, sleep_hours: null, deep_min: null, rem_min: null, core_min: null, awake_min: null, resting_hr: null, hrv_ms: null, steps: null, ...hdb[date] };
+    }
+    if (!del && (hasHealth || result.weight_kg != null)) {
+      const day = hdb[date] ?? {};
+      const data = {
+        date, sleep_hours: null, deep_min: null, rem_min: null, core_min: null, awake_min: null, resting_hr: null, hrv_ms: null, steps: null,
+        ...day, feel: day.feel ?? null, weight_kg: result.weight_kg ?? null,
+      };
       delete data.t;
-      for (const k of ['weight_kg', 'lean_mass_kg', 'body_fat_pct']) data[k] = result[k] ?? null;
+      delete data.weight_source;
+      if (data.weight_kg == null) {
+        // The health write has already succeeded. State is only an optional event field here.
+        const state = readState(uid);
+        let latest;
+        let latestTime = -Infinity;
+        if (Array.isArray(state?.bodyweight)) {
+          for (const entry of state.bodyweight) {
+            if (entry?.d !== date) continue;
+            const time = Number.isFinite(entry.t) ? entry.t : -Infinity;
+            if (!latest || time > latestTime) {
+              latest = entry;
+              latestTime = time;
+            }
+          }
+        }
+        if (Number.isFinite(latest?.w)) {
+          data.weight_kg = state.unit === 'lb' ? Number((latest.w * 0.45359237).toFixed(1)) : latest.w;
+          data.weight_source = 'carry';
+        }
+      }
+      for (const k of ['lean_mass_kg', 'body_fat_pct']) data[k] = result[k] ?? null;
       const ev = wh.envelope('health.daily', huser, data);
       result.event_id = ev.id;
       if (wh.config().url) wh.deliver(ev).catch(e => console.error('[webhook]', e));
@@ -2911,6 +2941,23 @@ const server = http.createServer(async (req, res) => {
   try { url = new URL(req.url, 'http://x'); }
   catch { return json(res, 400, { error: 'bad request' }); }
   let key = req.method + ' ' + url.pathname;
+  if (REQUIRE_API_TOKEN) {
+    // Only a direct container-local probe is exempt; forwarded health requests are protected.
+    const localHealth = ['GET', 'HEAD'].includes(req.method) && url.pathname === '/api/health'
+      && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)
+      && !req.headers['x-forwarded-for'] && !req.headers['x-real-ip'] && !req.headers['cf-connecting-ip'];
+    const hook = ['POST /api/hook/body', 'POST /api/hook/equipment', 'GET /api/hook/equipment'].includes(key);
+    // Verify before throttling so invalid traffic cannot lock out a valid credential.
+    const authorized = localHealth || sessionOf(req) || (hook && /^Bearer\s+/i.test(req.headers.authorization || '') && hookUser(req));
+    if (!authorized) {
+      const addr = limitAddress(req);
+      const wait = TOKEN_FAILURE_BUDGET.take('all') || TOKEN_FAILURES.retryAfter(addr) || TOKEN_FAILURES.fail(addr);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Connection', 'close');
+      if (wait) return tooMany(res, wait);
+      return json(res, 401, { error: 'unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
+    }
+  }
   // The one route with a parameter in its path. Mapped onto its template key here so the table
   // above stays a plain lookup, and so csrfOk and the catch-all see one name for every file.
   const mm = /^\/api\/media\/([0-9a-f]{64})$/.exec(url.pathname);
